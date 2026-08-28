@@ -143,6 +143,97 @@ class PickPlaceRunner:
         logger.info(f"[prepare] {len(poses)} 步全部完成")
         return True
 
+    def _fk_xyz(self):
+        """探测 FK 接口,返回 (x, y, z) 或 None(SDK 未暴露则跳过)。
+
+        rabo_robocap.LinkerArmA7 可能暴露的 FK 方法名(SDK 不确定,try 多个):
+            forward_kinematics / fk / compute_fk / get_ee_pose
+            / get_end_effector_pose / get_current_pose
+        返回格式尝试:
+            - np.ndarray shape (4,4) → 取 [0:3, 3]
+            - tuple/list 长度 ≥3 → 前 3 个当 (x, y, z)
+            - dict 含 'xyz' key → 取 xyz
+        """
+        import numpy as np
+        candidates = (
+            "forward_kinematics", "fk", "compute_fk",
+            "get_ee_pose", "get_end_effector_pose", "get_current_pose",
+        )
+        for name in candidates:
+            fn = getattr(self.arm, name, None)
+            if fn is None or not callable(fn):
+                continue
+            try:
+                res = fn()
+            except Exception as e:
+                logger.debug(f"[fk_xyz] {name}() 抛异常: {e}")
+                continue
+            # ndarray 4x4
+            if isinstance(res, np.ndarray) and res.shape == (4, 4):
+                return float(res[0, 3]), float(res[1, 3]), float(res[2, 3])
+            # tuple / list 前 3 个
+            if isinstance(res, (tuple, list)) and len(res) >= 3:
+                try:
+                    return float(res[0]), float(res[1]), float(res[2])
+                except (TypeError, ValueError):
+                    pass
+            # dict 含 'xyz'
+            if isinstance(res, dict) and "xyz" in res:
+                xyz = res["xyz"]
+                return float(xyz[0]), float(xyz[1]), float(xyz[2])
+            # 其它形式 → logger 一次提示,后续不再尝试
+            logger.info(
+                f"[fk_xyz] {name}() 格式未知: type={type(res).__name__}"
+                f" → 跳过 XYZ 日志"
+            )
+            return None
+        return None
+
+    def prepare_by_joints(self, joint_poses: list) -> bool:
+        """按关节角姿态列表顺序跑 arm.move_joints(q),跳出默认 home 卡位。
+
+        joint_poses: [(q_list, label), ...]
+            q_list: 7 个关节角 (rad, LinkerArmA7 是 7-DoF)
+            label:  仅用于日志
+        返回:全部 move_joints 成功 → True;任一抛异常 → False(不抛 MotionError)
+        日志:每步打 [prepare_joints] q=[...] → FK XYZ(若有 SDK FK 接口)
+        """
+        for i, jp in enumerate(joint_poses):
+            if not (isinstance(jp, (tuple, list)) and len(jp) == 2):
+                logger.warning(f"[prepare_joints] 跳过非法条目: {jp}")
+                continue
+            q, label = jp
+            if len(q) != 7:
+                logger.error(
+                    f"[prepare_joints] step {i+1} {label}"
+                    f" q 长度={len(q)} ≠ 7,跳过"
+                )
+                continue
+            q_str = ", ".join(f"{v:.3f}" for v in q)
+            logger.info(
+                f"[prepare_joints] step {i+1}/{len(joint_poses)}: {label}"
+                f" q=[{q_str}]"
+            )
+            try:
+                self.arm.move_joints(list(q))
+            except Exception as e:
+                logger.error(
+                    f"[prepare_joints] step {i+1} {label} move_joints 失败: {e}"
+                )
+                return False
+            ee = self._fk_xyz()
+            if ee is not None:
+                logger.info(
+                    f"[prepare_joints]   → FK end-effector=("
+                    f"{ee[0]:+.4f}, {ee[1]:+.4f}, {ee[2]:+.4f})"
+                )
+            else:
+                logger.info(
+                    f"[prepare_joints]   → move_joints 完成(FK 接口未暴露,XYZ 跳过)"
+                )
+        logger.info(f"[prepare_by_joints] {len(joint_poses)} 步全部完成")
+        return True
+
     def pick(self, x: float, y: float, z: float) -> bool:
         """在 (x, y, z) 抓一个目标。z 是从 depth 反投影到 base 系的高度(米)。
 
