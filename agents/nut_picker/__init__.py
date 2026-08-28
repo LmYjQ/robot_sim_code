@@ -226,20 +226,25 @@ def run():
 
     try:
         runner.home()
-        # 右臂起来会被桌子卡住 → 起来后跑两步预备姿态(侧平举 → 前平举)
-        if config.PREPARE_POSES:
+        # 预备姿态:优先用关节角(直接定姿态,不靠 pose_check 凑),失败回落到 XYZ
+        ok_prep = True
+        if config.PREPARE_JOINT_POSES:
+            labels = [label for _, label in config.PREPARE_JOINT_POSES]
             logger.info(
-                f"[nut_picker] 右臂预备姿态 {len(config.PREPARE_POSES)} 步"
-                f": {[p[-1] for p in config.PREPARE_POSES]}"
+                f"[nut_picker] 关节角预备姿态 {len(config.PREPARE_JOINT_POSES)} 步: {labels}"
+            )
+            ok_prep = runner.prepare_by_joints(config.PREPARE_JOINT_POSES)
+        elif config.PREPARE_POSES:
+            labels = [p[-1] for p in config.PREPARE_POSES]
+            logger.info(
+                f"[nut_picker] XYZ 预备姿态 {len(config.PREPARE_POSES)} 步: {labels}"
             )
             ok_prep = runner.prepare_pose(config.PREPARE_POSES)
-            if not ok_prep:
-                logger.error(
-                    "[nut_picker] 预备姿态失败(可能占位 XYZ 不可达),中止"
-                )
-                runner.shutdown()
-                hub.shutdown()
-                return None
+        if not ok_prep and (config.PREPARE_JOINT_POSES or config.PREPARE_POSES):
+            logger.error("[nut_picker] 预备姿态失败,中止")
+            runner.shutdown()
+            hub.shutdown()
+            return None
         for label, n_xyz, c_idx, c_xyz in targets:
             if dry_run:
                 logger.info(

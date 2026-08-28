@@ -51,6 +51,18 @@ PREPARE_POSES = [
     (-0.15, -0.15, 0.28, "前平举"),   # 略前伸到工作区上方,Z 与 big 平齐
 ]
 
+# 关节角预备姿态(优于 XYZ 预备:直接定姿态,不靠 pose_check 凑)
+# 单位:rad, 7 个关节角(LinkerArmA7 是 7-DoF)
+# 参考 agents/arm_hand_demo/__init__.py 已验证的关节角(左臂前伸三段):
+#   arm.move_joints([0, -3.14/2, 0, 0, 0, 0, 0])         ← 中间
+#   arm.move_joints([-3.14/2, -3.14/2, 0, 0, 0, 0, 0])   ← 中间
+#   arm.move_joints([-3.14/2, -3.14/2, -3.14/2, 0, 0, 0, 0]) ← 完全前伸
+# arm_hand_demo 用的是左臂;右臂关节角可能镜像,如果臂跑反方向就把 J1 符号反一下
+PREPARE_JOINT_POSES = [
+    ([0.0, -3.14159/2, 0.0, 0.0, 0.0, 0.0, 0.0], "侧平举"),       # J1 前倾,其他不动
+    ([-3.14159/2, -3.14159/2, -3.14159/2, 0.0, 0.0, 0.0, 0.0], "前平举"),  # J1+J2+J3 都前倾
+]
+
 # 用哪只臂去抓。可选 "left" | "right"。
 #   - "left"  → 沿用原配置 (LEFT_ARM_ID + LEFT_HAND_ID + LinkerHandO6Left)
 #   - "right" → (RIGHT_ARM_ID + RIGHT_HAND_ID + LinkerHandO6Right)
