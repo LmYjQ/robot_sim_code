@@ -37,38 +37,71 @@ LEFT_HAND_ID = "r136d7b4b6e527ea3875679b4bf7eeb7d"
 RIGHT_ARM_ID = "r412d237980e3167577d7aece10f7aedb"
 RIGHT_HAND_ID = "rcd72e2daf71f064c29aa45d4eeceeca9"   # ← 跑前必填
 
-# 右臂起来会被桌子卡住 → 起来后跑两步预备姿态再开始抓取:
-#   1. 侧平举(把臂抬起来 + 收到 base 侧边,远离桌面)
-#   2. 前平举(伸到工作区上方,准备 pick)
-# 坐标是 base_link 下米制 (x, y, z),rpy 用 GRIPPER_ROLL/PITCH/YAW
-# 占位值 —— 已在仿真里实测超工作空间的边界,下面这版是保守值:
-#   Z ≤ 0.30(实测 Z=0.50 不可达,Z=0.28 big 那点 OK)
-#   |Y| ≤ 0.15(实测 medium Y=-0.17 不可达)
-#   |X| ≤ 0.15(实测 big X=-0.305 略勉强,右臂从另一边来,先保守)
-# 不够"侧/前"的话,在 GUI 里手动拖右臂找两个安全姿态,把 end-effector XYZ 填回来
-PREPARE_POSES = [
-    (-0.15, -0.05, 0.30, "侧平举"),   # 抬起来 + 略侧
-    (-0.15, -0.15, 0.28, "前平举"),   # 略前伸到工作区上方,Z 与 big 平齐
-]
-
-# 关节角预备姿态(优于 XYZ 预备:直接定姿态,不靠 pose_check 凑)
-# 单位:rad, 7 个关节角(LinkerArmA7 是 7-DoF)
-# 参考 agents/arm_hand_demo/__init__.py 已验证的关节角(左臂前伸三段):
-#   arm.move_joints([0, -3.14/2, 0, 0, 0, 0, 0])         ← 中间
-#   arm.move_joints([-3.14/2, -3.14/2, 0, 0, 0, 0, 0])   ← 中间
-#   arm.move_joints([-3.14/2, -3.14/2, -3.14/2, 0, 0, 0, 0]) ← 完全前伸
-# arm_hand_demo 用的是左臂;右臂关节角可能镜像,如果臂跑反方向就把 J1 符号反一下
-PREPARE_JOINT_POSES = [
-    ([0.0, -3.14159/2, 0.0, 0.0, 0.0, 0.0, 0.0], "侧平举"),       # J1 前倾,其他不动
-    ([-3.14159/2, -3.14159/2, -3.14159/2, 0.0, 0.0, 0.0, 0.0], "前平举"),  # J1+J2+J3 都前倾
-]
+# ─────────────────────────────────────────────────────────────────────
+#  左/右臂 base_link → 世界系 的 4×4 变换
+# ─────────────────────────────────────────────────────────────────────
+# **必填**(2026-08-28 修复):之前的版本把 pixel_to_base 的输出(世界 XYZ)
+# 直接喂 arm.move_to() —— 但 arm.move_to() 用的是「臂自己的 base_link」系,
+# 二者差一个刚体变换,不补就会在错误原点上求解 IK,触发 out_of_workspace。
+#
+# 默认值 None:留空时会在 __init__.run() 打印 warning,并 fallback 到单位矩阵
+# (即「世界系 ≈ 臂 base_link」,治不好但不会崩)。正确做法:
+#
+#   1. 仿真里把臂抬到任意已知姿态(比如 home)
+#   2. `ros2 topic echo /gazebo/model_states --once`
+#      或 `ros2 service call /gazebo/get_model_state ... gazebo_msgs/GetModelState`
+#      拿到 arm_id 对应 SDF model 的世界 pose(若 link 不是 model 的根就再 lookup_transform)
+#   3. 把 (xyz, rpy) 填到下面 / 跑 world_pose_to_T() 算 4×4 贴回来
+#
+# 也可写一个一次性脚本 calibrate_arm_base.py:
+#   - 控臂走 3 个显著姿态,读 arm.get_pose() 得 (x_arm, y_arm, z_arm) in base_link
+#   - 同步读 gazebo model_state 得 (x_world, y_world, z_world) in world
+#   - 算 T_world→base(由 2 组对应点 PnP 或直接 4×4)
+# 首次跑前建议先看 README.md 新增的「arm base_link 世界位姿」章节。
+LEFT_ARM_TO_WORLD_T: np.ndarray | None = None
+RIGHT_ARM_TO_WORLD_T: np.ndarray | None = None
 
 # 用哪只臂去抓。可选 "left" | "right"。
 #   - "left"  → 沿用原配置 (LEFT_ARM_ID + LEFT_HAND_ID + LinkerHandO6Left)
 #   - "right" → (RIGHT_ARM_ID + RIGHT_HAND_ID + LinkerHandO6Right)
-# 注意:无论哪只臂,head_rgb 反投影出的 XYZ 都在 base_link(整机底盘)下,
-#    直接喂 arm.move_to(同一个坐标系),K + T 不需要按臂切换。
+# 修正(2026-08-28):head_rgb 反投影出的 XYZ 是**世界系**(由 gt.json GT 标定得出),
+# 不是底盘 base_link,也不是臂 base_link。要喂 arm.move_to() 必须先经
+# `selected_arm_to_world_T() → inverse()` 转成所选臂的 base_link。
 ARM_TO_USE = "right"
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  预备姿态(prepare)
+# ─────────────────────────────────────────────────────────────────────
+# 修复(2026-08-28):之前 PREPARE_POSES 是硬编码的 XYZ 占位值,实测 -0.15/-0.15/0.28
+# 直接 out_of_workspace(臂 base_link 系不在那个位置)。现在改为:
+#   1. PREPARE_JOINT_POSES — 关节角预备(直接定姿态,不靠 pose_check 凑)。
+#      单位 rad,7 个关节角(LinkerArmA7 是 7-DoF)。空列表 = 跳过关节预备。
+#   2. PREPARE_POSES — XYZ 预备(arm base_link 系下的米),仅在关节角为空时启用。
+#      空列表 = 跳过 XYZ 预备(交给 motion.prepare_safe() 做基于实读的安全增量)。
+#      填值前必须先跑 probe_workspace.py 确认可达范围,否则还是会 out_of_workspace。
+#
+# 关节角参考 arm_hand_demo 已验证的左臂三段前伸:
+#   arm.move_joints([0, -3.14/2, 0, 0, 0, 0, 0])         ← 中间
+#   arm.move_joints([-3.14/2, -3.14/2, 0, 0, 0, 0, 0])   ← 中间
+#   arm.move_joints([-3.14/2, -3.14/2, -3.14/2, 0, 0, 0, 0]) ← 完全前伸
+# arm_hand_demo 用左臂;右臂关节角可能镜像 —— 如果臂跑反方向就把 J1 符号反一下。
+# 右臂工作空间是臂 base_link 系下(左/右臂的 base_link 位置不同),所以关节角
+# 可能需要重新标定,先用 0 列表,跑 `python -m agents.nut_picker.probe_workspace`
+# 看可达范围后再填。
+
+# 关节角预备姿态(优先于 XYZ 预备)
+PREPARE_JOINT_POSES: list = [
+    # ([0.0, -3.14159/2, 0.0, 0.0, 0.0, 0.0, 0.0], "侧平举"),
+    # ([-3.14159/2, -3.14159/2, -3.14159/2, 0.0, 0.0, 0.0, 0.0], "前平举"),
+]
+
+# XYZ 预备姿态(仅当 PREPARE_JOINT_POSES 为空时启用)
+# 空列表 → motion 用 arm.get_pose() 实读当前末端,在 arm base_link 系下做小幅安全增量
+PREPARE_POSES: list = [
+    # (-0.15, -0.05, 0.30, "侧平举"),
+    # (-0.15, -0.15, 0.28, "前平举"),
+]
 
 
 def selected_arm_ids() -> tuple[str, str]:
@@ -84,6 +117,40 @@ def selected_arm_ids() -> tuple[str, str]:
 
 def is_right_arm() -> bool:
     return ARM_TO_USE == "right"
+
+
+def selected_arm_to_world_T() -> np.ndarray:
+    """根据 ARM_TO_USE 返回所选臂的 `T_arm_base → world` 4×4 矩阵。
+
+    若对应 *_TO_WORLD_T 还没填(None),返回单位矩阵并由调用方负责打 warning。
+    业务里要算「世界 → 臂 base」时取 inverse。
+    """
+    T = RIGHT_ARM_TO_WORLD_T if is_right_arm() else LEFT_ARM_TO_WORLD_T
+    if T is None:
+        # fallback:身份(单位矩阵),即「世界系 ≈ 臂 base_link」—— 通常是错的。
+        return np.eye(4, dtype=np.float64)
+    return T
+
+
+def world_pose_to_T(xyz: tuple[float, float, float],
+                    rpy: tuple[float, float, float]) -> np.ndarray:
+    """(xyz, rpy) → 4×4 齐次变换矩阵(欧拉约定:Rx @ Ry @ Rz,内旋 XYZ)。
+
+    给 LEFT/RIGHT_ARM_TO_WORLD_T 填值时用的 helper。
+    不依赖 scipy(本环境不一定装),用纯 numpy 手写 Rx/Ry/Rz。
+    """
+    roll, pitch, yaw = rpy
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    Rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]], dtype=np.float64)
+    Ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]], dtype=np.float64)
+    Rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]], dtype=np.float64)
+    Rm = Rx @ Ry @ Rz
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = Rm
+    T[:3, 3] = np.asarray(xyz, dtype=np.float64)
+    return T
 
 
 # sim: 用平台仿真;real: 真机;切换只需改下面两个值

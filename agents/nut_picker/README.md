@@ -110,7 +110,58 @@ BOX_HSV_HIGH = (130, 255, 255)
 
 调整:H 范围(±10)、S/V 上下限(按实物)。
 
-### 5. 运动高度(`APPROACH_HEIGHT_M` / `GRASP_HEIGHT_M` / `PLACE_HEIGHT_M`)
+### 5. 臂 base_link 世界位姿(`LEFT_ARM_TO_WORLD_T` / `RIGHT_ARM_TO_WORLD_T`)
+
+**2026-08-28 新增必填项**(修复坐标系 bug)。
+
+完整坐标链路:
+
+```
+像素 (u, v) → 内参反投影 → camera 系
+            → HEAD_TO_BASE_T(camera → 世界)             [标定得出]
+            → inv(SELECTED_ARM_TO_WORLD_T) (世界 → 臂 base)  [本节新增,必填]
+            → arm.move_to()
+```
+
+旧版直接把 `pixel_to_base()` 的世界 XYZ 喂给 `arm.move_to()`,
+但 `arm.move_to()` 用的是「臂自己的 base_link」系,原点不在世界原点 —— 差一个刚体变换,IK 在错误原点求解,触发 `out_of_workspace`。
+
+填值方法:
+
+```python
+import agents.nut_picker.config as cfg
+
+# 在仿真里把臂抬到 home,跑:
+#   ros2 service call /gazebo/get_model_state \
+#       gazebo_msgs/srv/GetModelState \
+#       "{name: 'r412d237980e3167577d7aece10f7aedb'}" --once
+# 拿到 xyz / orientation。直接传给 helper:
+cfg.RIGHT_ARM_TO_WORLD_T = cfg.world_pose_to_T(
+    xyz=(0.50, 0.20, 0.78),
+    rpy=(0.0, 0.0, 0.0),   # gazebo 给四元数,自己转 rpy
+)
+```
+
+或者写个 `calibrate_arm_base.py` 自动算(参考 `position_validation/validate_scene_intrinsics.py` 的反推思路)。
+
+未填时 `__init__.run()` 会打 WARNING 并 fallback 单位矩阵 —— 不会崩,但抓不准。
+
+### 6. 预备姿态(`PREPARE_JOINT_POSES` / `PREPARE_POSES` / `prepare_safe`)
+
+**2026-08-28 重构**(修复「硬编码占位值永远 out_of_workspace」bug)。
+
+决策树(`__init__.run()` 里):
+
+1. `PREPARE_JOINT_POSES` 非空 → `arm.move_joints(q)` 跑关节角预备
+2. 否则 `PREPARE_POSES` 非空 → `arm.move_to(x, y, z)` 跑 XYZ 预备(走 `pose_check`)
+3. 两条都空 → `motion.prepare_safe()` 基于 `arm.get_pose()` 实读,在臂 base_link 系下做小幅抬升(`PREPARE_SAFE_DELTA_Z_M`, 默认 0.05m)
+
+旧版默认 `PREPARE_POSES = [(-0.15, -0.05, 0.30), (-0.15, -0.15, 0.28)]` 硬编码,
+实测在右臂 base_link 系下直接 out_of_workspace。新版默认值是空列表 → 走 `prepare_safe()`。
+
+如要回到关节角预备,先跑 `python -m agents.nut_picker.probe_workspace`
+扫右臂可达范围,再填关节角(参考 `arm_hand_demo` 的左臂三段前伸)。
+
 
 **当前值**:`APPROACH_HEIGHT_M = 0.05`(raw depth 标定后下调)、`GRASP_HEIGHT_M = 0.015`、`PLACE_HEIGHT_M = 0.02`
 

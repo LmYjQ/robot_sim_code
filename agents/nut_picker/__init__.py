@@ -193,30 +193,65 @@ def run():
         _save_overlay(rgb, nuts, box)
 
     # ── 4. 反投影到 base 坐标 ────────────────────────────────────────
+    # 完整坐标链路(2026-08-28 修复):
+    #   像素 → depth → 相机内参 → camera frame
+    #     → HEAD_TO_BASE_T (camera → 世界)        [标定得出,见 config.HEAD_TO_BASE_T]
+    #     → selected_arm_to_world_T() 的 inverse    [「世界 → 臂 base_link」,必填]
+    #     → arm.move_to()
+    #
+    # 之前 bug:直接把 pixel_to_base 的输出(世界 XYZ)喂给 arm.move_to() ——
+    # 但 arm.move_to() 用的是「臂自己的 base_link」系,不在世界原点上,差一个
+    # 刚体变换,所以 IK 解出来坐标对不上,触发 out_of_workspace。
+    T_arm_to_world = config.selected_arm_to_world_T()
+    if (config.is_right_arm() and config.RIGHT_ARM_TO_WORLD_T is None) or (
+        not config.is_right_arm() and config.LEFT_ARM_TO_WORLD_T is None
+    ):
+        logger.warning(
+            f"[nut_picker] ⚠️ {config.ARM_TO_USE!r} 臂的 *_ARM_TO_WORLD_T 未填,"
+            f" fallback 单位矩阵(世界 ≈ 臂 base_link)→ 大概率 out_of_workspace。"
+            f" 请在 config.py 填好并跑 calibrate_arm_base.py 重测。"
+        )
+    T_world_to_arm = np.linalg.inv(T_arm_to_world)
+    logger.info(
+        f"[nut_picker] 坐标系链: pixel → cam → HEAD_TO_BASE_T (→ 世界) → inv(T_arm_to_world) → 臂 base_link"
+    )
+
     pairs = list(zip(nuts, box["cells"]))   # 按 (big, cell0), (medium, cell1), (small, cell2)
-    targets = []  # [(nut_label, nut_xyz, cell_idx, cell_xyz), ...]
+    targets = []  # [(nut_label, nut_xyz_world, nut_xyz_arm, cell_idx, cell_xyz_world, cell_xyz_arm), ...]
     for nut, cell in pairs:
-        n_xyz = geometry.pixel_to_base(
+        n_xyz_world = geometry.pixel_to_base(
             *nut["centroid_px"], rgb_shape=rgb_shape, depth=depth,
             intrinsics=config.HEAD_CAMERA_INTRINSICS,
             head_to_base_T=config.HEAD_TO_BASE_T,
             table_z_fallback_m=config.TABLE_Z_FALLBACK_M,
         )
-        c_xyz = geometry.pixel_to_base(
+        c_xyz_world = geometry.pixel_to_base(
             *cell["centroid_px"], rgb_shape=rgb_shape, depth=depth,
             intrinsics=config.HEAD_CAMERA_INTRINSICS,
             head_to_base_T=config.HEAD_TO_BASE_T,
             table_z_fallback_m=config.TABLE_Z_FALLBACK_M,
         )
-        if n_xyz is None or c_xyz is None:
+        if n_xyz_world is None or c_xyz_world is None:
             logger.error(f"[nut_picker] 反投影失败: nut={nut['label']} cell={cell['index']}")
             hub.shutdown()
             return None
-        targets.append((nut["label"], n_xyz, cell["index"], c_xyz))
-        # 「计算得到的坐标」= geometry.pixel_to_base 的输出(已 base_link 系 / 米)
+        # 世界 → 臂 base_link
+        n_xyz_arm = tuple(
+            float(v) for v in (T_world_to_arm @ np.array([*n_xyz_world, 1.0]))[:3]
+        )
+        c_xyz_arm = tuple(
+            float(v) for v in (T_world_to_arm @ np.array([*c_xyz_world, 1.0]))[:3]
+        )
+        targets.append(
+            (nut["label"], n_xyz_world, n_xyz_arm, cell["index"], c_xyz_world, c_xyz_arm)
+        )
         logger.info(
-            f"[plan] 计算坐标  nut {nut['label']:>6s} n_xyz=({n_xyz[0]:.4f}, {n_xyz[1]:.4f}, {n_xyz[2]:.4f})"
-            f"  cell{cell['index']} c_xyz=({c_xyz[0]:.4f}, {c_xyz[1]:.4f}, {c_xyz[2]:.4f})"
+            f"[plan] 计算坐标  nut {nut['label']:>6s}"
+            f"  world=({n_xyz_world[0]:+.4f}, {n_xyz_world[1]:+.4f}, {n_xyz_world[2]:+.4f})"
+            f"  arm_base=({n_xyz_arm[0]:+.4f}, {n_xyz_arm[1]:+.4f}, {n_xyz_arm[2]:+.4f})"
+            f"  |  cell{cell['index']}"
+            f"  world=({c_xyz_world[0]:+.4f}, {c_xyz_world[1]:+.4f}, {c_xyz_world[2]:+.4f})"
+            f"  arm_base=({c_xyz_arm[0]:+.4f}, {c_xyz_arm[1]:+.4f}, {c_xyz_arm[2]:+.4f})"
         )
 
     # ── 5. 执行抓放 ─────────────────────────────────────────────────
@@ -226,7 +261,11 @@ def run():
 
     try:
         runner.home()
-        # 预备姿态:优先用关节角(直接定姿态,不靠 pose_check 凑),失败回落到 XYZ
+        # 预备姿态决策树(2026-08-28):
+        #   1. PREPARE_JOINT_POSES 非空 → 关节角预备(直接定姿态,不走 pose_check 凑)
+        #   2. 否则 PREPARE_POSES 非空 → XYZ 预备(走 pose_check)
+        #   3. 两条都空 → motion.prepare_safe() 基于 arm.get_pose() 实读做小幅抬升
+        #      (取代之前硬编码占位值 -0.15/-0.15/0.28 必 out_of_workspace 的旧实现)
         ok_prep = True
         if config.PREPARE_JOINT_POSES:
             labels = [label for _, label in config.PREPARE_JOINT_POSES]
@@ -240,41 +279,50 @@ def run():
                 f"[nut_picker] XYZ 预备姿态 {len(config.PREPARE_POSES)} 步: {labels}"
             )
             ok_prep = runner.prepare_pose(config.PREPARE_POSES)
-        if not ok_prep and (config.PREPARE_JOINT_POSES or config.PREPARE_POSES):
+        else:
+            logger.info(
+                "[nut_picker] PREPARE_JOINT_POSES / PREPARE_POSES 都为空,"
+                " 用 prepare_safe()(基于 arm.get_pose() 实读 + 安全增量)"
+            )
+            ok_prep = runner.prepare_safe()
+        if not ok_prep:
             logger.error("[nut_picker] 预备姿态失败,中止")
             runner.shutdown()
             hub.shutdown()
             return None
-        for label, n_xyz, c_idx, c_xyz in targets:
+        for label, n_xyz_world, n_xyz_arm, c_idx, c_xyz_world, c_xyz_arm in targets:
             if dry_run:
                 logger.info(
-                    f"[dry-run] pick {label} @ {n_xyz} → cell{c_idx} @ {c_xyz} (skip motion)"
+                    f"[dry-run] pick {label} @ {n_xyz_arm} (world={n_xyz_world})"
+                    f" → cell{c_idx} @ {c_xyz_arm} (world={c_xyz_world}) (skip motion)"
                 )
                 continue
-            # 直接用 depth 反投影出的 XYZ(motion 内部加 APPROACH/GRASP/PLACE 偏移)
-            nx, ny, nz = n_xyz
-            cx, cy, cz = c_xyz
-            # 「发给 arm.move_to 的入参」= motion.pick / motion.place 的第一参数 = n_xyz / c_xyz
+            # 直接用臂 base_link 系下的 XYZ(motion 内部加 APPROACH/GRASP/PLACE 偏移)
+            nx, ny, nz = n_xyz_arm
+            cx, cy, cz = c_xyz_arm
+            # 「发给 arm.move_to 的入参」= motion.pick / motion.place 的第一参数 = n_xyz_arm / c_xyz_arm
             # (motion 内部再加 APPROACH/GRASP/PLACE 偏移,见 motion._move_to 日志)
             logger.info(
-                f"[exec] 传给 motion.pick  ({nx:.4f}, {ny:.4f}, {nz:.4f})"
-                f" | 传给 motion.place ({cx:.4f}, {cy:.4f}, {cz:.4f})"
+                f"[exec] world → arm_base 变换已应用,即将发给 arm.move_to:"
+                f" pick target=({nx:+.4f}, {ny:+.4f}, {nz:+.4f})"
+                f" | place target=({cx:+.4f}, {cy:+.4f}, {cz:+.4f})"
                 f" | {label} → cell{c_idx}"
             )
-            # [compare] 三列一行:场景 GT / 相机检测 / 即将发给 motion (= arm.move_to 的入参)
-            # (现在 APPROACH=0,detected == move_to_input;调 APPROACH 后 move_to_input 的 Z 会和 detected 分开)
+            # [compare] 四列一行:场景 GT / 反投影到世界 / 转到臂 base / 即将发给 motion
+            # (现在 APPROACH=0,world_base == arm_base + 0;调 APPROACH 后 arm_base 的 Z 会再加偏移)
             gt = gt_by_label.get(label)
             if gt is not None:
-                err_mm = (
-                    float(np.linalg.norm(np.array([nx, ny, nz]) - np.array(gt)))
+                err_world_mm = (
+                    float(np.linalg.norm(np.array(n_xyz_world) - np.array(gt)))
                     * 1000.0
                 )
                 logger.info(
                     f"[compare] {label:>6s} | "
                     f"gt_scene=({gt[0]:+.4f}, {gt[1]:+.4f}, {gt[2]:+.4f}) | "
-                    f"detected=({nx:+.4f}, {ny:+.4f}, {nz:+.4f}) | "
+                    f"detected_world=({n_xyz_world[0]:+.4f}, {n_xyz_world[1]:+.4f}, {n_xyz_world[2]:+.4f}) | "
+                    f"to_arm_base=({nx:+.4f}, {ny:+.4f}, {nz:+.4f}) | "
                     f"move_to_input=({nx:+.4f}, {ny:+.4f}, {nz:+.4f}) | "
-                    f"err_det_vs_gt={err_mm:6.1f}mm"
+                    f"err_world_vs_gt={err_world_mm:6.1f}mm"
                 )
             else:
                 logger.warning(

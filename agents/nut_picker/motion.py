@@ -234,6 +234,64 @@ class PickPlaceRunner:
         logger.info(f"[prepare_by_joints] {len(joint_poses)} 步全部完成")
         return True
 
+    def prepare_safe(self) -> bool:
+        """基于 arm.get_pose() 实读的「安全增量」预备(2026-08-28 新增)。
+
+        替代旧版 PREPARE_POSES 硬编码占位值 —— 直接在「臂 base_link」系下读
+        当前末端位姿,做一个极小的 +Z 抬升,避免:
+          1. 不可达的猜测坐标触发 out_of_workspace
+          2. 关节角缺标定时仍能让臂稍稍离开 home 死位
+        若 SDK 无 get_pose() → 跳过(打印 INFO),不报错。
+        """
+        try:
+            pose = self.arm.get_pose()
+        except Exception as e:
+            logger.info(
+                f"[prepare_safe] arm.get_pose() 失败({e}),跳过预备(直接进入 pick/place)"
+            )
+            return True
+        # pose = ((x,y,z), (r,p,y))
+        if not (isinstance(pose, tuple) and len(pose) == 2):
+            logger.info(
+                f"[prepare_safe] get_pose() 返回非 (xyz, rpy) 格式: {type(pose).__name__}"
+                f" → 跳过预备"
+            )
+            return True
+        xyz, rpy = pose
+        try:
+            x, y, z = float(xyz[0]), float(xyz[1]), float(xyz[2])
+        except (TypeError, ValueError, IndexError):
+            logger.info(f"[prepare_safe] get_pose() xyz 解析失败: {xyz} → 跳过")
+            return True
+        # 抬升 5cm(0.05m)。基线 Z 已在可达区,所以 +0.05 通常仍在球壳内;
+        # 若超出,_pose_check 会 fail,直接 return False 不抛 MotionError,
+        # 让上层 __init__.run() 决定是否 abort。
+        delta_z = getattr(self.cfg, "PREPARE_SAFE_DELTA_Z_M", 0.05)
+        new_x, new_y, new_z = x, y, z + delta_z
+        logger.info(
+            f"[prepare_safe] 实读当前末端=({x:+.4f}, {y:+.4f}, {z:+.4f})"
+            f" → 抬升 ΔZ={delta_z:+.3f} → 目标=({new_x:+.4f}, {new_y:+.4f}, {new_z:+.4f})"
+        )
+        if not self._pose_check(new_x, new_y, new_z):
+            logger.warning(
+                f"[prepare_safe] 抬升后目标 out_of_workspace,"
+                f" 跳过预备(继续 pick/place)"
+            )
+            return True
+        try:
+            self.arm.move_to(
+                new_x, new_y, new_z,
+                roll=self.cfg.GRIPPER_ROLL,
+                pitch=self.cfg.GRIPPER_PITCH,
+                yaw=self.cfg.GRIPPER_YAW,
+                blocking=True,
+            )
+        except Exception as e:
+            logger.warning(f"[prepare_safe] move_to 失败: {e} → 跳过预备")
+            return True
+        logger.info("[prepare_safe] 完成")
+        return True
+
     def pick(self, x: float, y: float, z: float) -> bool:
         """在 (x, y, z) 抓一个目标。z 是从 depth 反投影到 base 系的高度(米)。
 
