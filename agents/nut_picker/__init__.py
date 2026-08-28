@@ -24,7 +24,13 @@ import time
 import numpy as np
 
 from drivers.camera import CameraHub
-from rabo_robocap import LinkerArmA7, LinkerHandO6Left
+import rabo_robocap
+from rabo_robocap import LinkerArmA7
+# LinkerHandO6Left / LinkerHandO6Right 不在这里 import,
+# 用 getattr 动态拿 — SDK 没 LinkerHandO6Right 时给清晰错误而不是 ImportError。
+
+# 加载场景 GT(用于 [compare] 三列对比日志)
+from agents.position_validation import validation as pv_validation
 
 from . import config
 from . import detector
@@ -89,10 +95,21 @@ def _save_debug_overlay(rgb: np.ndarray, *, note: str = "",
 
 
 def run():
+    log_dir = "logs"
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(
+        log_dir, f"nut_picker_{time.strftime('%Y%m%d-%H%M%S')}.log"
+    )
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        handlers=[
+            logging.FileHandler(log_path, encoding="utf-8"),
+            logging.StreamHandler(),   # stderr,保留平台可见性
+        ],
+        force=True,   # 防止别处已 basicConfig 过导致本设置被忽略
     )
+    logger.info(f"[nut_picker] 日志写入: {log_path}")
 
     dry_run = config.DRY_RUN
     save_overlay = config.SAVE_OVERLAY
@@ -100,6 +117,44 @@ def run():
         f"[nut_picker] 启动:DRY_RUN={dry_run} SAVE_OVERLAY={save_overlay} "
         f"ARM_MODE={config.ARM_MODE}"
     )
+
+    # ── 0. 启动自检:占位 ID + hand 类存在性 ─────────────────────
+    arm_id, hand_id = config.selected_arm_ids()
+    hand_cls_name = "LinkerHandO6Right" if config.is_right_arm() else "LinkerHandO6Left"
+    if "TODO_FILL" in arm_id or "TODO_FILL" in hand_id:
+        logger.error(
+            f"[nut_picker] ARM_TO_USE={config.ARM_TO_USE!r},"
+            f" 但 RIGHT_*_ID 仍有 TODO_FILL 占位未填: arm_id={arm_id!r} hand_id={hand_id!r}。"
+            f" 改 agents/nut_picker/config.py 后再跑。"
+        )
+        return None
+    if not hasattr(rabo_robocap, hand_cls_name):
+        logger.error(
+            f"[nut_picker] rabo_robocap.{hand_cls_name} 不存在(SDK 类名可能不同),"
+            f" 用 `python -c \"import rabo_robocap; print([n for n in dir(rabo_robocap) if 'Hand' in n])\"`"
+            f" 查 SDK 实际类名后改 __init__.run 的 hand_cls_name。"
+        )
+        return None
+    hand_cls = getattr(rabo_robocap, hand_cls_name)
+    logger.info(
+        f"[nut_picker] ARM_TO_USE={config.ARM_TO_USE}"
+        f" arm_id={arm_id} hand_id={hand_id} hand_cls={hand_cls_name}"
+    )
+
+    # ── 0b. 加载场景 GT(供 [compare] 三列对比用,缺失不致命) ────────
+    gt_by_label: dict = {}
+    try:
+        scene = pv_validation.load_scene_params()
+        scene_nuts = [o for o in scene["objects"] if o["kind"] == "nut"]
+        gt_by_label = {
+            label: tuple(o["xyz"])
+            for label, o in zip(["big", "medium", "small"], scene_nuts)
+        }
+        logger.info(
+            f"[nut_picker] 已加载场景 GT: {gt_by_label}"
+        )
+    except pv_validation.ValidationError as e:
+        logger.warning(f"[nut_picker] 场景 GT 加载失败,[compare] 跳过对比: {e}")
 
     # ── 1. 相机 ────────────────────────────────────────────────────
     hub = CameraHub(config.CAMERAS, node_name="nut_picker")
@@ -158,28 +213,68 @@ def run():
             hub.shutdown()
             return None
         targets.append((nut["label"], n_xyz, cell["index"], c_xyz))
+        # 「计算得到的坐标」= geometry.pixel_to_base 的输出(已 base_link 系 / 米)
         logger.info(
-            f"[plan] {nut['label']} @ {tuple(round(v, 3) for v in n_xyz)}"
-            f"  →  cell{cell['index']} @ {tuple(round(v, 3) for v in c_xyz)}"
+            f"[plan] 计算坐标  nut {nut['label']:>6s} n_xyz=({n_xyz[0]:.4f}, {n_xyz[1]:.4f}, {n_xyz[2]:.4f})"
+            f"  cell{cell['index']} c_xyz=({c_xyz[0]:.4f}, {c_xyz[1]:.4f}, {c_xyz[2]:.4f})"
         )
 
     # ── 5. 执行抓放 ─────────────────────────────────────────────────
-    arm = LinkerArmA7(robot_id=config.LEFT_ARM_ID, mode=config.ARM_MODE)
-    hand = LinkerHandO6Left(robot_id=config.LEFT_HAND_ID, mode=config.HAND_MODE)
+    arm = LinkerArmA7(robot_id=arm_id, mode=config.ARM_MODE)
+    hand = hand_cls(robot_id=hand_id, mode=config.HAND_MODE)
     runner = motion_module.PickPlaceRunner(arm, hand, config)
 
     try:
         runner.home()
+        # 右臂起来会被桌子卡住 → 起来后跑两步预备姿态(侧平举 → 前平举)
+        if config.PREPARE_POSES:
+            logger.info(
+                f"[nut_picker] 右臂预备姿态 {len(config.PREPARE_POSES)} 步"
+                f": {[p[-1] for p in config.PREPARE_POSES]}"
+            )
+            ok_prep = runner.prepare_pose(config.PREPARE_POSES)
+            if not ok_prep:
+                logger.error(
+                    "[nut_picker] 预备姿态失败(可能占位 XYZ 不可达),中止"
+                )
+                runner.shutdown()
+                hub.shutdown()
+                return None
         for label, n_xyz, c_idx, c_xyz in targets:
             if dry_run:
                 logger.info(
                     f"[dry-run] pick {label} @ {n_xyz} → cell{c_idx} @ {c_xyz} (skip motion)"
                 )
                 continue
-            logger.info(f"[exec] pick {label} @ {n_xyz} → cell{c_idx} @ {c_xyz}")
             # 直接用 depth 反投影出的 XYZ(motion 内部加 APPROACH/GRASP/PLACE 偏移)
             nx, ny, nz = n_xyz
             cx, cy, cz = c_xyz
+            # 「发给 arm.move_to 的入参」= motion.pick / motion.place 的第一参数 = n_xyz / c_xyz
+            # (motion 内部再加 APPROACH/GRASP/PLACE 偏移,见 motion._move_to 日志)
+            logger.info(
+                f"[exec] 传给 motion.pick  ({nx:.4f}, {ny:.4f}, {nz:.4f})"
+                f" | 传给 motion.place ({cx:.4f}, {cy:.4f}, {cz:.4f})"
+                f" | {label} → cell{c_idx}"
+            )
+            # [compare] 三列一行:场景 GT / 相机检测 / 即将发给 motion (= arm.move_to 的入参)
+            # (现在 APPROACH=0,detected == move_to_input;调 APPROACH 后 move_to_input 的 Z 会和 detected 分开)
+            gt = gt_by_label.get(label)
+            if gt is not None:
+                err_mm = (
+                    float(np.linalg.norm(np.array([nx, ny, nz]) - np.array(gt)))
+                    * 1000.0
+                )
+                logger.info(
+                    f"[compare] {label:>6s} | "
+                    f"gt_scene=({gt[0]:+.4f}, {gt[1]:+.4f}, {gt[2]:+.4f}) | "
+                    f"detected=({nx:+.4f}, {ny:+.4f}, {nz:+.4f}) | "
+                    f"move_to_input=({nx:+.4f}, {ny:+.4f}, {nz:+.4f}) | "
+                    f"err_det_vs_gt={err_mm:6.1f}mm"
+                )
+            else:
+                logger.warning(
+                    f"[compare] {label:>6s} | scene GT 缺失,跳过对比"
+                )
             ok_pick = runner.pick(nx, ny, nz)
             if not ok_pick:
                 logger.warning(f"[exec] pick {label} 失败,跳过 place")

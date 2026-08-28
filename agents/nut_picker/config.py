@@ -29,6 +29,51 @@ WAIT_TIMEOUT = 20.0
 LEFT_ARM_ID = "rbd03ebf4ebf83c6a6a64754454bc520a"
 LEFT_HAND_ID = "r136d7b4b6e527ea3875679b4bf7eeb7d"
 
+# 右臂 ID(2026-08-28 改成右臂抓取 —— medium/small 在左臂工作空间外)
+#   arm_id: 已从场景 SDF @name 确认 → r412d237980e3167577d7aece10f7aedb
+#   hand_id: 用户未提供,先用 TODO_FILL_RIGHT_HAND_ID 占位,跑前必填:
+#       - 仿真里 `ros2 topic list | grep r412d23` 看 hand topic 前缀
+#       - 或查场景 SDF 里 right_hand link 的 model @name
+RIGHT_ARM_ID = "r412d237980e3167577d7aece10f7aedb"
+RIGHT_HAND_ID = "rcd72e2daf71f064c29aa45d4eeceeca9"   # ← 跑前必填
+
+# 右臂起来会被桌子卡住 → 起来后跑两步预备姿态再开始抓取:
+#   1. 侧平举(把臂抬起来 + 收到 base 侧边,远离桌面)
+#   2. 前平举(伸到工作区上方,准备 pick)
+# 坐标是 base_link 下米制 (x, y, z),rpy 用 GRIPPER_ROLL/PITCH/YAW
+# 占位值 —— 已在仿真里实测超工作空间的边界,下面这版是保守值:
+#   Z ≤ 0.30(实测 Z=0.50 不可达,Z=0.28 big 那点 OK)
+#   |Y| ≤ 0.15(实测 medium Y=-0.17 不可达)
+#   |X| ≤ 0.15(实测 big X=-0.305 略勉强,右臂从另一边来,先保守)
+# 不够"侧/前"的话,在 GUI 里手动拖右臂找两个安全姿态,把 end-effector XYZ 填回来
+PREPARE_POSES = [
+    (-0.15, -0.05, 0.30, "侧平举"),   # 抬起来 + 略侧
+    (-0.15, -0.15, 0.28, "前平举"),   # 略前伸到工作区上方,Z 与 big 平齐
+]
+
+# 用哪只臂去抓。可选 "left" | "right"。
+#   - "left"  → 沿用原配置 (LEFT_ARM_ID + LEFT_HAND_ID + LinkerHandO6Left)
+#   - "right" → (RIGHT_ARM_ID + RIGHT_HAND_ID + LinkerHandO6Right)
+# 注意:无论哪只臂,head_rgb 反投影出的 XYZ 都在 base_link(整机底盘)下,
+#    直接喂 arm.move_to(同一个坐标系),K + T 不需要按臂切换。
+ARM_TO_USE = "right"
+
+
+def selected_arm_ids() -> tuple[str, str]:
+    """根据 ARM_TO_USE 返回 (arm_id, hand_id)。"""
+    if ARM_TO_USE == "right":
+        return RIGHT_ARM_ID, RIGHT_HAND_ID
+    if ARM_TO_USE == "left":
+        return LEFT_ARM_ID, LEFT_HAND_ID
+    raise ValueError(
+        f"ARM_TO_USE 必须 'left' 或 'right',得到 {ARM_TO_USE!r}"
+    )
+
+
+def is_right_arm() -> bool:
+    return ARM_TO_USE == "right"
+
+
 # sim: 用平台仿真;real: 真机;切换只需改下面两个值
 ARM_MODE = "sim"
 HAND_MODE = "sim"
